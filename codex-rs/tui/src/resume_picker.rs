@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -14,10 +15,12 @@ use crate::tui::TuiEvent;
 use chrono::DateTime;
 use chrono::Utc;
 use codex_app_server_protocol::Thread;
+use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadListCwdFilter;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadSortKey;
 use codex_app_server_protocol::ThreadSourceKind;
+use codex_app_server_protocol::Turn;
 use codex_protocol::ThreadId;
 use codex_utils_path as path_utils;
 use color_eyre::eyre::Result;
@@ -1287,6 +1290,19 @@ fn human_time_ago(ts: DateTime<Utc>, reference_now: DateTime<Utc>) -> String {
     }
 }
 
+fn short_time_ago(ts: DateTime<Utc>, reference_now: DateTime<Utc>) -> String {
+    let secs = (reference_now - ts).num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 60 * 60 {
+        format!("{}m", secs / 60)
+    } else if secs < 60 * 60 * 24 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
+
 fn format_updated_label_at(row: &Row, reference_now: DateTime<Utc>) -> String {
     match (row.updated_at, row.created_at) {
         (Some(updated), _) => human_time_ago(updated, reference_now),
@@ -1494,6 +1510,761 @@ fn column_visibility(
         show_updated,
         show_branch,
         show_cwd,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split-pane resume picker (/resume-dev)
+// ---------------------------------------------------------------------------
+
+use crate::history_cell;
+use crate::history_cell::AgentMarkdownCell;
+use crate::history_cell::HistoryCell;
+use crate::history_cell::PlainHistoryCell;
+use crate::history_cell::UserHistoryCell;
+use crate::render::renderable::Renderable;
+use crate::style::user_message_style;
+use ratatui::buffer::Buffer;
+use ratatui::style::Style;
+use ratatui::widgets::Paragraph;
+use ratatui::widgets::WidgetRef;
+use ratatui::widgets::Wrap;
+
+enum DevBackgroundEvent {
+    PageLoaded {
+        request_token: usize,
+        search_token: Option<usize>,
+        page: std::io::Result<PickerPage>,
+    },
+    PreviewLoaded {
+        thread_id: ThreadId,
+        turns: std::io::Result<Vec<Turn>>,
+    },
+}
+
+struct PreviewReadRequest {
+    thread_id: ThreadId,
+}
+
+fn spawn_dev_page_loader(
+    app_server: AppServerSession,
+    cwd_filter: Option<PathBuf>,
+    include_non_interactive: bool,
+    bg_tx: mpsc::UnboundedSender<DevBackgroundEvent>,
+    preview_rx: mpsc::UnboundedReceiver<PreviewReadRequest>,
+) -> PageLoader {
+    let (request_tx, mut request_rx) = mpsc::unbounded_channel::<PageLoadRequest>();
+    let bg_tx_preview = bg_tx.clone();
+
+    tokio::spawn(async move {
+        let mut app_server = app_server;
+        let mut preview_rx = preview_rx;
+        loop {
+            tokio::select! {
+                Some(request) = request_rx.recv() => {
+                    let cursor = request.cursor.map(|PageCursor::AppServer(cursor)| cursor);
+                    let page = load_app_server_page(
+                        &mut app_server,
+                        cursor,
+                        cwd_filter.as_deref(),
+                        request.provider_filter,
+                        request.sort_key,
+                        include_non_interactive,
+                    )
+                    .await;
+                    let _ = bg_tx.send(DevBackgroundEvent::PageLoaded {
+                        request_token: request.request_token,
+                        search_token: request.search_token,
+                        page,
+                    });
+                }
+                Some(preview_req) = preview_rx.recv() => {
+                    let result = app_server
+                        .thread_read(preview_req.thread_id, /*include_turns*/ true)
+                        .await;
+                    let turns = match result {
+                        Ok(thread) => Ok(thread.turns),
+                        Err(err) => Err(std::io::Error::other(err)),
+                    };
+                    let _ = bg_tx_preview.send(DevBackgroundEvent::PreviewLoaded {
+                        thread_id: preview_req.thread_id,
+                        turns,
+                    });
+                }
+                else => break,
+            }
+        }
+        if let Err(err) = app_server.shutdown().await {
+            warn!(%err, "Failed to shut down app-server dev picker session");
+        }
+    });
+
+    Arc::new(move |request: PageLoadRequest| {
+        let _ = request_tx.send(request);
+    })
+}
+
+fn turns_to_cells(turns: &[Turn], cwd: &Path) -> Vec<Arc<dyn HistoryCell>> {
+    let mut cells: Vec<Arc<dyn HistoryCell>> = Vec::new();
+    for turn in turns {
+        for item in &turn.items {
+            match item {
+                ThreadItem::UserMessage { content, .. } => {
+                    let mut message = String::new();
+                    let mut remote_urls = Vec::new();
+                    let mut local_images = Vec::new();
+                    for input in content {
+                        match input {
+                            codex_app_server_protocol::UserInput::Text { text, .. } => {
+                                message.push_str(text);
+                            }
+                            codex_app_server_protocol::UserInput::Image { url } => {
+                                remote_urls.push(url.clone());
+                            }
+                            codex_app_server_protocol::UserInput::LocalImage { path } => {
+                                local_images.push(path.clone());
+                            }
+                            codex_app_server_protocol::UserInput::Mention { name, .. } => {
+                                message.push_str(&format!("@{name}"));
+                            }
+                            codex_app_server_protocol::UserInput::Skill { name, .. } => {
+                                message.push_str(&format!("[skill: {name}]"));
+                            }
+                        }
+                    }
+                    if !message.is_empty() || !remote_urls.is_empty() {
+                        cells.push(Arc::new(history_cell::new_user_prompt(
+                            message,
+                            Vec::new(),
+                            local_images,
+                            remote_urls,
+                        )));
+                    }
+                }
+                ThreadItem::AgentMessage { text, .. } => {
+                    if !text.is_empty() {
+                        cells.push(Arc::new(AgentMarkdownCell::new(
+                            text.clone(),
+                            cwd,
+                        )));
+                    }
+                }
+                ThreadItem::CommandExecution {
+                    command,
+                    aggregated_output,
+                    exit_code,
+                    ..
+                } => {
+                    let mut lines: Vec<Line<'static>> = Vec::new();
+                    let status = match exit_code {
+                        Some(0) | None => "Ran".green(),
+                        Some(_) => "Ran".red(),
+                    };
+                    lines.push(Line::from(vec![
+                        status,
+                        " ".into(),
+                        Span::from(command.clone()).bold(),
+                    ]));
+                    if let Some(output) = aggregated_output {
+                        if !output.is_empty() {
+                            let truncated = if output.len() > 500 {
+                                format!("{}…", &output[..500])
+                            } else {
+                                output.clone()
+                            };
+                            for line in truncated.lines().take(10) {
+                                lines.push(Line::from(Span::from(format!("  {line}")).dim()));
+                            }
+                        }
+                    }
+                    cells.push(Arc::new(PlainHistoryCell::new(lines)));
+                }
+                ThreadItem::FileChange { changes, .. } => {
+                    let mut lines: Vec<Line<'static>> = Vec::new();
+                    for change in changes {
+                        lines.push(Line::from(vec![
+                            "  ".into(),
+                            Span::from(change.path.clone()).cyan(),
+                        ]));
+                    }
+                    if !lines.is_empty() {
+                        cells.push(Arc::new(PlainHistoryCell::new(lines)));
+                    }
+                }
+                ThreadItem::McpToolCall {
+                    server, tool, ..
+                } => {
+                    cells.push(Arc::new(PlainHistoryCell::new(vec![
+                        Line::from(vec![
+                            "MCP ".dim(),
+                            Span::from(format!("{server}/{tool}")).cyan(),
+                        ]),
+                    ])));
+                }
+                _ => {}
+            }
+        }
+    }
+    cells
+}
+
+struct PreviewData {
+    cells: Vec<Arc<dyn HistoryCell>>,
+    turn_count: usize,
+}
+
+struct DevPickerState {
+    picker: PickerState,
+    preview_tx: mpsc::UnboundedSender<PreviewReadRequest>,
+    preview_cache: HashMap<ThreadId, PreviewData>,
+    preview_loading: Option<ThreadId>,
+    preview_scroll: std::cell::Cell<usize>,
+    preview_max_scroll: std::cell::Cell<usize>,
+    last_previewed: Option<ThreadId>,
+    preview_cwd: PathBuf,
+}
+
+impl DevPickerState {
+    fn new(
+        picker: PickerState,
+        preview_tx: mpsc::UnboundedSender<PreviewReadRequest>,
+        preview_cwd: PathBuf,
+    ) -> Self {
+        Self {
+            picker,
+            preview_tx,
+            preview_cache: HashMap::new(),
+            preview_loading: None,
+            preview_scroll: std::cell::Cell::new(0),
+            preview_max_scroll: std::cell::Cell::new(0),
+            last_previewed: None,
+            preview_cwd,
+        }
+    }
+
+    fn selected_thread_id(&self) -> Option<ThreadId> {
+        self.picker
+            .filtered_rows
+            .get(self.picker.selected)
+            .and_then(|row| row.thread_id)
+    }
+
+    fn request_preview_if_needed(&mut self) {
+        let Some(thread_id) = self.selected_thread_id() else {
+            return;
+        };
+        if self.last_previewed == Some(thread_id) {
+            return;
+        }
+        self.last_previewed = Some(thread_id);
+        self.preview_scroll.set(0);
+        if self.preview_cache.contains_key(&thread_id) {
+            return;
+        }
+        if self.preview_loading == Some(thread_id) {
+            return;
+        }
+        self.preview_loading = Some(thread_id);
+        let _ = self.preview_tx.send(PreviewReadRequest { thread_id });
+    }
+
+    fn handle_preview_loaded(&mut self, thread_id: ThreadId, turns: std::io::Result<Vec<Turn>>) {
+        if self.preview_loading == Some(thread_id) {
+            self.preview_loading = None;
+        }
+        match turns {
+            Ok(turns) => {
+                let turn_count = turns.len();
+                let total_items: usize = turns.iter().map(|t| t.items.len()).sum();
+                tracing::info!(
+                    %thread_id,
+                    turn_count,
+                    total_items,
+                    "Loaded preview turns"
+                );
+                let cwd = self
+                    .picker
+                    .filtered_rows
+                    .iter()
+                    .find(|r| r.thread_id == Some(thread_id))
+                    .and_then(|r| r.cwd.as_deref())
+                    .unwrap_or(&self.preview_cwd);
+                let cells = turns_to_cells(&turns, cwd);
+                self.preview_cache.insert(
+                    thread_id,
+                    PreviewData {
+                        cells,
+                        turn_count,
+                    },
+                );
+            }
+            Err(err) => {
+                warn!(%err, "Failed to load preview for thread");
+            }
+        }
+        self.picker.request_frame();
+    }
+}
+
+pub async fn run_resume_dev_picker_with_app_server(
+    tui: &mut Tui,
+    config: &Config,
+    show_all: bool,
+    include_non_interactive: bool,
+    app_server: AppServerSession,
+) -> Result<SessionSelection> {
+    let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+    let (preview_tx, preview_rx) = mpsc::unbounded_channel();
+    let is_remote = app_server.is_remote();
+    let cwd_filter = if show_all {
+        None
+    } else {
+        app_server.remote_cwd_override().map(Path::to_path_buf)
+    };
+
+    let provider_filter = if is_remote {
+        ProviderFilter::Any
+    } else {
+        ProviderFilter::MatchDefault(config.model_provider_id.to_string())
+    };
+    let filter_cwd = if show_all || is_remote {
+        None
+    } else {
+        std::env::current_dir().ok()
+    };
+    let preview_cwd = config.cwd.to_path_buf();
+
+    let page_loader = spawn_dev_page_loader(
+        app_server,
+        cwd_filter,
+        include_non_interactive,
+        bg_tx,
+        preview_rx,
+    );
+
+    let alt = AltScreenGuard::enter(tui);
+
+    let picker = PickerState::new(
+        alt.tui.frame_requester(),
+        page_loader,
+        provider_filter,
+        show_all,
+        filter_cwd,
+        SessionPickerAction::Resume,
+    );
+    let mut state = DevPickerState::new(picker, preview_tx, preview_cwd);
+    state.picker.start_initial_load();
+    state.picker.request_frame();
+
+    let mut tui_events = alt.tui.event_stream().fuse();
+    let mut background_events = UnboundedReceiverStream::new(bg_rx).fuse();
+
+    loop {
+        tokio::select! {
+            Some(ev) = tui_events.next() => {
+                match ev {
+                    TuiEvent::Key(key) => {
+                        if matches!(key.kind, KeyEventKind::Release) {
+                            continue;
+                        }
+                        let prev_selected = state.picker.selected;
+                        match key {
+                            KeyEvent {
+                                code: KeyCode::Left,
+                                modifiers: KeyModifiers::SHIFT,
+                                ..
+                            } => {
+                                state.preview_scroll.set(
+                                    state.preview_scroll.get().saturating_sub(5),
+                                );
+                                state.picker.request_frame();
+                                continue;
+                            }
+                            KeyEvent {
+                                code: KeyCode::Right,
+                                modifiers: KeyModifiers::SHIFT,
+                                ..
+                            } => {
+                                state.preview_scroll.set(
+                                    state.preview_scroll.get()
+                                        .saturating_add(5)
+                                        .min(state.preview_max_scroll.get()),
+                                );
+                                state.picker.request_frame();
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        if let Some(sel) = state.picker.handle_key(key).await? {
+                            return Ok(sel);
+                        }
+                        if state.picker.selected != prev_selected {
+                            state.request_preview_if_needed();
+                        }
+                    }
+                    TuiEvent::Draw | TuiEvent::Resize => {
+                        if let Ok(size) = alt.tui.terminal.size() {
+                            let list_height = size.height.saturating_sub(5) as usize;
+                            state.picker.update_view_rows(list_height);
+                            state.picker.ensure_minimum_rows_for_view(list_height);
+                        }
+                        state.request_preview_if_needed();
+                        draw_dev_picker(alt.tui, &state)?;
+                    }
+                    _ => {}
+                }
+            }
+            Some(event) = background_events.next() => {
+                match event {
+                    DevBackgroundEvent::PageLoaded {
+                        request_token,
+                        search_token,
+                        page,
+                    } => {
+                        state.picker.handle_background_event(BackgroundEvent::PageLoaded {
+                            request_token,
+                            search_token,
+                            page,
+                        }).await?;
+                        state.request_preview_if_needed();
+                    }
+                    DevBackgroundEvent::PreviewLoaded { thread_id, turns } => {
+                        state.handle_preview_loaded(thread_id, turns);
+                    }
+                }
+            }
+            else => break,
+        }
+    }
+
+    Ok(SessionSelection::StartFresh)
+}
+
+fn draw_dev_picker(tui: &mut Tui, state: &DevPickerState) -> std::io::Result<()> {
+    let height = tui.terminal.size()?.height;
+    tui.draw(height, |frame| {
+        let area = frame.area();
+
+        let [header, search, info, body, hint] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+        // Header
+        let header_line: Line = vec![
+            "Resume a previous session".bold().cyan(),
+            "  ".into(),
+            "Sort:".dim(),
+            " ".into(),
+            sort_key_label(state.picker.sort_key).magenta(),
+        ]
+        .into();
+        frame.render_widget_ref(header_line, header);
+
+        // Search line
+        frame.render_widget_ref(search_line(&state.picker), search);
+
+        // Selected row info line (branch + turns + cwd)
+        let info_line: Line = if let Some(row) =
+            state.picker.filtered_rows.get(state.picker.selected)
+        {
+            let mut spans: Vec<Span> = Vec::new();
+            if let Some(branch) = row.git_branch.as_deref() {
+                spans.push(" ".into());
+                spans.push(Span::from(branch.to_string()).cyan());
+            }
+            if let Some(thread_id) = row.thread_id {
+                if let Some(data) = state.preview_cache.get(&thread_id) {
+                    if !spans.is_empty() {
+                        spans.push("  ".into());
+                    }
+                    let label = if data.turn_count == 1 {
+                        "1 turn".to_string()
+                    } else {
+                        format!("{} turns", data.turn_count)
+                    };
+                    spans.push(Span::from(label).dim());
+                }
+            }
+            if let Some(cwd) = row.cwd.as_ref() {
+                if !spans.is_empty() {
+                    spans.push("  ".into());
+                }
+                spans.push(Span::from(cwd.display().to_string()).dim());
+            }
+            if spans.is_empty() {
+                Line::default()
+            } else {
+                Line::from(spans)
+            }
+        } else {
+            Line::default()
+        };
+        frame.render_widget_ref(info_line, info);
+
+        // Split body: sidebar (left) | preview (right)
+        let sidebar_width = (area.width * 2 / 5).max(30).min(area.width);
+        let preview_width = area.width.saturating_sub(sidebar_width + 1);
+
+        if preview_width < 10 {
+            let metrics = calculate_column_metrics(
+                &state.picker.filtered_rows,
+                state.picker.show_all,
+                state.picker.relative_time_reference.unwrap_or_else(Utc::now),
+            );
+            let [columns, list] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas(body);
+            render_column_headers(frame, columns, &metrics, state.picker.sort_key);
+            render_list(frame, list, &state.picker, &metrics);
+        } else {
+            let [sidebar, divider, preview] = Layout::horizontal([
+                Constraint::Length(sidebar_width),
+                Constraint::Length(1),
+                Constraint::Min(preview_width),
+            ])
+            .areas(body);
+
+            render_sidebar_list(frame, sidebar, &state.picker);
+
+            for y in divider.y..divider.y.saturating_add(divider.height) {
+                let rect = Rect::new(divider.x, y, 1, 1);
+                frame.render_widget_ref(Line::from("│".dim()), rect);
+            }
+
+            render_preview_pane(frame, preview, state);
+        }
+
+        // Hint line
+        let hint_line: Line = vec![
+            key_hint::plain(KeyCode::Enter).into(),
+            " to resume ".dim(),
+            "  ".dim(),
+            key_hint::plain(KeyCode::Esc).into(),
+            " new ".dim(),
+            "  ".dim(),
+            key_hint::ctrl(KeyCode::Char('c')).into(),
+            " quit ".dim(),
+            "  ".dim(),
+            key_hint::plain(KeyCode::Tab).into(),
+            " sort ".dim(),
+            "  ".dim(),
+            "⇧←/→".bold(),
+            " scroll preview".dim(),
+        ]
+        .into();
+        frame.render_widget_ref(hint_line, hint);
+    })
+}
+
+fn render_sidebar_list(
+    frame: &mut crate::custom_terminal::Frame,
+    area: Rect,
+    state: &PickerState,
+) {
+    if area.height == 0 {
+        return;
+    }
+
+    let rows = &state.filtered_rows;
+    if rows.is_empty() {
+        let message = render_empty_state_line(state);
+        frame.render_widget_ref(message, area);
+        return;
+    }
+
+    let reference_now = state.relative_time_reference.unwrap_or_else(Utc::now);
+    let capacity = area.height as usize;
+    let start = state.scroll_top.min(rows.len().saturating_sub(1));
+    let end = rows.len().min(start + capacity);
+
+    for (idx, row) in rows[start..end].iter().enumerate() {
+        let is_sel = start + idx == state.selected;
+        let marker = if is_sel { "▸ ".bold().cyan() } else { "  ".into() };
+
+        let time_str = match (row.updated_at, row.created_at) {
+            (Some(t), _) | (None, Some(t)) => short_time_ago(t, reference_now),
+            _ => String::new(),
+        };
+
+        let marker_width = 2usize;
+        let time_width = time_str.len().min(16);
+        let gap = 2usize;
+        let preview_budget = (area.width as usize)
+            .saturating_sub(marker_width + time_width + gap);
+
+        let preview_text = truncate_text(row.display_preview(), preview_budget);
+
+        let mut spans: Vec<Span> = vec![marker];
+        if is_sel {
+            spans.push(Span::from(preview_text).bold());
+        } else {
+            spans.push(Span::from(preview_text));
+        }
+        if !time_str.is_empty() {
+            spans.push(Span::from(" ".repeat(gap)));
+            spans.push(Span::from(time_str).dim());
+        }
+
+        let line: Line = spans.into();
+        let rect = Rect::new(area.x, area.y + idx as u16, area.width, 1);
+        frame.render_widget_ref(line, rect);
+    }
+
+    if state.pagination.loading.is_pending() && (end - start) < capacity {
+        let y = area.y + (end - start) as u16;
+        if y < area.y.saturating_add(area.height) {
+            let loading_line: Line = vec!["  ".into(), "Loading…".italic().dim()].into();
+            let rect = Rect::new(area.x, y, area.width, 1);
+            frame.render_widget_ref(loading_line, rect);
+        }
+    }
+}
+
+fn render_preview_pane(
+    frame: &mut crate::custom_terminal::Frame,
+    area: Rect,
+    state: &DevPickerState,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let Some(thread_id) = state.selected_thread_id() else {
+        let msg: Line = "No session selected".dim().into();
+        frame.render_widget_ref(msg, area);
+        return;
+    };
+
+    if state.preview_loading == Some(thread_id) && !state.preview_cache.contains_key(&thread_id) {
+        let loading: Line = "Loading conversation…".italic().dim().into();
+        frame.render_widget_ref(loading, area);
+        return;
+    }
+
+    let Some(preview_data) = state.preview_cache.get(&thread_id) else {
+        let waiting: Line = "Loading conversation…".italic().dim().into();
+        frame.render_widget_ref(waiting, area);
+        return;
+    };
+
+    let cells = &preview_data.cells;
+
+    if cells.is_empty() {
+        let empty: Line = "No messages in this conversation".dim().into();
+        frame.render_widget_ref(empty, area);
+        return;
+    }
+
+    // Render cells using the same pattern as the transcript overlay:
+    // UserHistoryCell gets user_message_style background, others get default.
+    // Each non-continuation cell gets a 1-line top inset for spacing.
+    let buf = frame.buffer_mut();
+    let user_style = user_message_style();
+    let width = area.width;
+
+    // Compute total content height and per-cell heights.
+    let mut cell_heights: Vec<u16> = Vec::with_capacity(cells.len());
+    let mut total_height: usize = 0;
+    for (i, cell) in cells.iter().enumerate() {
+        let spacing: u16 = if i > 0 && !cell.is_stream_continuation() {
+            1
+        } else {
+            0
+        };
+        let h = cell.desired_transcript_height(width) + spacing;
+        cell_heights.push(h);
+        total_height += h as usize;
+    }
+
+    let needs_scroll_bar = total_height > area.height as usize;
+    let content_height = if needs_scroll_bar {
+        area.height.saturating_sub(1) as usize
+    } else {
+        area.height as usize
+    };
+    let max_scroll = total_height.saturating_sub(content_height);
+    state.preview_max_scroll.set(max_scroll);
+    // On first render of a conversation (scroll still at 0 and content overflows),
+    // jump to the bottom so the most recent activity is visible.
+    if state.preview_scroll.get() == 0 && max_scroll > 0 {
+        state.preview_scroll.set(max_scroll);
+    }
+    let scroll = state.preview_scroll.get().min(max_scroll);
+
+    // Render cells into the viewport with scroll offset, same as PagerView.
+    let mut y: isize = -(scroll as isize);
+    for (i, cell) in cells.iter().enumerate() {
+        let cell_h = cell_heights[i];
+        let spacing: u16 = if i > 0 && !cell.is_stream_continuation() {
+            1
+        } else {
+            0
+        };
+        let content_h = cell_h - spacing;
+        let top = y + spacing as isize;
+        let bottom = top + content_h as isize;
+        y = top + content_h as isize;
+
+        if bottom <= 0 {
+            continue;
+        }
+        if top >= content_height as isize {
+            break;
+        }
+
+        let is_user = cell.as_any().is::<UserHistoryCell>();
+        let style = if is_user { user_style } else { Style::default() };
+        let lines = cell.transcript_lines(width);
+        let para = Paragraph::new(ratatui::text::Text::from(lines))
+            .style(style)
+            .wrap(Wrap { trim: false });
+
+        if top < 0 {
+            let skip = (-top) as u16;
+            let draw_h = content_h
+                .saturating_sub(skip)
+                .min(content_height as u16);
+            if draw_h > 0 {
+                let mut tmp = Buffer::empty(Rect::new(0, 0, width, content_h));
+                para.render(Rect::new(0, 0, width, content_h), &mut tmp);
+                for row in 0..draw_h {
+                    for col in 0..width {
+                        let src = &tmp[(col, skip + row)];
+                        buf[(area.x + col, area.y + row)] = src.clone();
+                    }
+                }
+            }
+        } else {
+            let draw_y = area.y + top as u16;
+            let draw_h =
+                content_h.min((content_height as u16).saturating_sub(top as u16));
+            if draw_h > 0 {
+                let draw_area = Rect::new(area.x, draw_y, width, draw_h);
+                para.render(draw_area, buf);
+            }
+        }
+    }
+
+    if needs_scroll_bar {
+        let pct = if max_scroll == 0 {
+            100
+        } else {
+            (scroll * 100) / max_scroll
+        };
+        let indicator = format!("─ {pct}% ─");
+        let bar_y = area.y + area.height.saturating_sub(1);
+        let bar_rect = Rect::new(area.x, bar_y, width, 1);
+        Span::from("─".repeat(width as usize))
+            .dim()
+            .render_ref(bar_rect, buf);
+        Span::from(indicator).dim().render_ref(bar_rect, buf);
     }
 }
 

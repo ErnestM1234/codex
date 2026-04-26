@@ -144,6 +144,9 @@ impl ChatWidget {
             SlashCommand::Resume => {
                 self.app_event_tx.send(AppEvent::OpenResumePicker);
             }
+            SlashCommand::ResumeDev => {
+                self.app_event_tx.send(AppEvent::OpenResumeDevPicker);
+            }
             SlashCommand::Fork => {
                 self.app_event_tx.send(AppEvent::ForkCurrentSession);
             }
@@ -845,6 +848,7 @@ impl ChatWidget {
             | SlashCommand::New
             | SlashCommand::Clear
             | SlashCommand::Resume
+            | SlashCommand::ResumeDev
             | SlashCommand::Fork
             | SlashCommand::Init
             | SlashCommand::Compact

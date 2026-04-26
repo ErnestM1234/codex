@@ -101,6 +101,55 @@ impl App {
                 // Leaving alt-screen may blank the inline viewport; force a redraw either way.
                 tui.frame_requester().schedule_frame();
             }
+            AppEvent::OpenResumeDevPicker => {
+                let picker_app_server = match crate::start_app_server_for_picker(
+                    &self.config,
+                    &match self.remote_app_server_url.clone() {
+                        Some(websocket_url) => crate::AppServerTarget::Remote {
+                            websocket_url,
+                            auth_token: self.remote_app_server_auth_token.clone(),
+                        },
+                        None => crate::AppServerTarget::Embedded,
+                    },
+                    self.environment_manager.clone(),
+                )
+                .await
+                {
+                    Ok(app_server) => app_server,
+                    Err(err) => {
+                        self.chat_widget.add_error_message(format!(
+                            "Failed to start TUI session picker: {err}"
+                        ));
+                        return Ok(AppRunControl::Continue);
+                    }
+                };
+                match crate::resume_picker::run_resume_dev_picker_with_app_server(
+                    tui,
+                    &self.config,
+                    /*show_all*/ false,
+                    /*include_non_interactive*/ false,
+                    picker_app_server,
+                )
+                .await?
+                {
+                    SessionSelection::Resume(target_session) => {
+                        match self
+                            .resume_target_session(tui, app_server, target_session)
+                            .await?
+                        {
+                            AppRunControl::Continue => {}
+                            AppRunControl::Exit(reason) => {
+                                return Ok(AppRunControl::Exit(reason));
+                            }
+                        }
+                    }
+                    SessionSelection::Exit
+                    | SessionSelection::StartFresh
+                    | SessionSelection::Fork(_) => {}
+                }
+
+                tui.frame_requester().schedule_frame();
+            }
             AppEvent::ResumeSessionByIdOrName(id_or_name) => {
                 match crate::lookup_session_target_with_app_server(app_server, &id_or_name).await? {
                     Some(target_session) => {
