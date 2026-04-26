@@ -1725,36 +1725,7 @@ fn turns_to_cells(turns: &[Turn], cwd: &Path) -> Vec<Arc<dyn HistoryCell>> {
                         )));
                     }
                 }
-                ThreadItem::CommandExecution {
-                    command,
-                    aggregated_output,
-                    exit_code,
-                    ..
-                } => {
-                    let mut lines: Vec<Line<'static>> = Vec::new();
-                    let status = match exit_code {
-                        Some(0) | None => "Ran".green(),
-                        Some(_) => "Ran".red(),
-                    };
-                    lines.push(Line::from(vec![
-                        status,
-                        " ".into(),
-                        Span::from(command.clone()).bold(),
-                    ]));
-                    if let Some(output) = aggregated_output {
-                        if !output.is_empty() {
-                            let truncated = if output.len() > 500 {
-                                format!("{}…", &output[..500])
-                            } else {
-                                output.clone()
-                            };
-                            for line in truncated.lines().take(10) {
-                                lines.push(Line::from(Span::from(format!("  {line}")).dim()));
-                            }
-                        }
-                    }
-                    cells.push(Arc::new(PlainHistoryCell::new(lines)));
-                }
+                ThreadItem::CommandExecution { .. } => {}
                 ThreadItem::FileChange { changes, .. } => {
                     let mut lines: Vec<Line<'static>> = Vec::new();
                     for change in changes {
@@ -1787,6 +1758,8 @@ fn turns_to_cells(turns: &[Turn], cwd: &Path) -> Vec<Arc<dyn HistoryCell>> {
 struct PreviewData {
     cells: Vec<Arc<dyn HistoryCell>>,
     turn_count: usize,
+    streaming_text: String,
+    is_working: bool,
 }
 
 struct DevPickerState {
@@ -1855,6 +1828,87 @@ impl DevPickerState {
         let _ = self.preview_tx.send(PreviewReadRequest { thread_id });
     }
 
+    fn handle_server_event(&mut self, event: codex_app_server_client::AppServerEvent) {
+        use codex_app_server_client::AppServerEvent;
+        use codex_app_server_protocol::ServerNotification;
+
+        let notification = match event {
+            AppServerEvent::ServerNotification(n) => n,
+            _ => return,
+        };
+
+        match notification {
+            ServerNotification::AgentMessageDelta(delta) => {
+                let Ok(tid) = ThreadId::from_string(&delta.thread_id) else {
+                    return;
+                };
+                if self.selected_thread_id() != Some(tid) {
+                    return;
+                }
+                if let Some(data) = self.preview_cache.get_mut(&tid) {
+                    data.streaming_text.push_str(&delta.delta);
+                    data.is_working = true;
+                    self.preview_scroll.set(usize::MAX);
+                    self.picker.request_frame();
+                }
+            }
+            ServerNotification::ItemCompleted(completed) => {
+                let Ok(tid) = ThreadId::from_string(&completed.thread_id) else {
+                    return;
+                };
+                if let Some(data) = self.preview_cache.get_mut(&tid) {
+                    let cwd = self
+                        .picker
+                        .filtered_rows
+                        .iter()
+                        .find(|r| r.thread_id == Some(tid))
+                        .and_then(|r| r.cwd.as_deref())
+                        .unwrap_or(&self.preview_cwd);
+                    let new_cells = turns_to_cells(
+                        &[Turn {
+                            id: completed.turn_id,
+                            items: vec![completed.item],
+                            status: codex_app_server_protocol::TurnStatus::InProgress,
+                            error: None,
+                            started_at: None,
+                            completed_at: None,
+                            duration_ms: None,
+                        }],
+                        cwd,
+                    );
+                    for cell in new_cells {
+                        data.cells.push(cell);
+                    }
+                    data.streaming_text.clear();
+                    data.turn_count = data.turn_count.max(1);
+                    self.preview_scroll.set(usize::MAX);
+                    self.picker.request_frame();
+                }
+            }
+            ServerNotification::TurnStarted(started) => {
+                let Ok(tid) = ThreadId::from_string(&started.thread_id) else {
+                    return;
+                };
+                if let Some(data) = self.preview_cache.get_mut(&tid) {
+                    data.is_working = true;
+                    data.streaming_text.clear();
+                    self.picker.request_frame();
+                }
+            }
+            ServerNotification::TurnCompleted(completed) => {
+                let Ok(tid) = ThreadId::from_string(&completed.thread_id) else {
+                    return;
+                };
+                if let Some(data) = self.preview_cache.get_mut(&tid) {
+                    data.is_working = false;
+                    data.streaming_text.clear();
+                    self.picker.request_frame();
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn handle_preview_loaded(&mut self, thread_id: ThreadId, turns: std::io::Result<Vec<Turn>>) {
         if self.preview_loading == Some(thread_id) {
             self.preview_loading = None;
@@ -1877,11 +1931,18 @@ impl DevPickerState {
                     .and_then(|r| r.cwd.as_deref())
                     .unwrap_or(&self.preview_cwd);
                 let cells = turns_to_cells(&turns, cwd);
+                let is_working = self
+                    .live_statuses
+                    .get(&thread_id.to_string())
+                    .map(|s| matches!(s, ThreadStatus::Active { .. }))
+                    .unwrap_or(false);
                 self.preview_cache.insert(
                     thread_id,
                     PreviewData {
                         cells,
                         turn_count,
+                        streaming_text: String::new(),
+                        is_working,
                     },
                 );
             }
@@ -2050,9 +2111,11 @@ pub async fn run_resume_dev_picker_with_app_server(
                     }
                 }
             }
-            // Drain main app-server events so its outgoing queue doesn't
-            // fill up and block turn completion processing.
-            Some(_) = main_app_server.next_event() => {}
+            // Drain main app-server events to keep the queue flowing and
+            // process live updates for the previewed conversation.
+            Some(event) = main_app_server.next_event() => {
+                state.handle_server_event(event);
+            }
             else => break,
         }
     }
@@ -2315,24 +2378,54 @@ fn render_preview_pane(
     };
 
     let cells = &preview_data.cells;
+    let has_streaming = !preview_data.streaming_text.is_empty();
+    let is_working = preview_data.is_working;
 
-    if cells.is_empty() {
+    if cells.is_empty() && !has_streaming && !is_working {
         let empty: Line = "No messages in this conversation".dim().into();
         frame.render_widget_ref(empty, area);
         return;
     }
 
-    // Render cells using the same pattern as the transcript overlay:
-    // UserHistoryCell gets user_message_style background, others get default.
-    // Each non-continuation cell gets a 1-line top inset for spacing.
+    // Build a temporary streaming cell if there's in-flight text.
+    let streaming_cell: Option<Arc<dyn HistoryCell>> = if has_streaming {
+        let cwd = state
+            .picker
+            .filtered_rows
+            .get(state.picker.selected)
+            .and_then(|r| r.cwd.as_deref())
+            .unwrap_or(&state.preview_cwd);
+        Some(Arc::new(AgentMarkdownCell::new(
+            preview_data.streaming_text.clone(),
+            cwd,
+        )))
+    } else {
+        None
+    };
+
+    // Build a "working..." indicator cell.
+    let working_cell: Option<Arc<dyn HistoryCell>> = if is_working {
+        Some(Arc::new(PlainHistoryCell::new(vec![
+            Line::from("Working…".italic().dim()),
+        ])))
+    } else {
+        None
+    };
+
+    // Collect all renderable cells: committed + streaming + working.
+    let all_cells: Vec<&Arc<dyn HistoryCell>> = cells
+        .iter()
+        .chain(streaming_cell.iter())
+        .chain(working_cell.iter())
+        .collect();
+
     let buf = frame.buffer_mut();
     let user_style = user_message_style();
     let width = area.width;
 
-    // Compute total content height and per-cell heights.
-    let mut cell_heights: Vec<u16> = Vec::with_capacity(cells.len());
+    let mut cell_heights: Vec<u16> = Vec::with_capacity(all_cells.len());
     let mut total_height: usize = 0;
-    for (i, cell) in cells.iter().enumerate() {
+    for (i, cell) in all_cells.iter().enumerate() {
         let spacing: u16 = if i > 0 && !cell.is_stream_continuation() {
             1
         } else {
@@ -2351,16 +2444,16 @@ fn render_preview_pane(
     };
     let max_scroll = total_height.saturating_sub(content_height);
     state.preview_max_scroll.set(max_scroll);
-    // On first render of a conversation (scroll still at 0 and content overflows),
-    // jump to the bottom so the most recent activity is visible.
-    if state.preview_scroll.get() == 0 && max_scroll > 0 {
+    // Jump to bottom on first render or when live content pushes scroll to max.
+    let current_scroll = state.preview_scroll.get();
+    if (current_scroll == 0 || current_scroll >= max_scroll) && max_scroll > 0 {
         state.preview_scroll.set(max_scroll);
     }
     let scroll = state.preview_scroll.get().min(max_scroll);
 
     // Render cells into the viewport with scroll offset, same as PagerView.
     let mut y: isize = -(scroll as isize);
-    for (i, cell) in cells.iter().enumerate() {
+    for (i, cell) in all_cells.iter().enumerate() {
         let cell_h = cell_heights[i];
         let spacing: u16 = if i > 0 && !cell.is_stream_continuation() {
             1
