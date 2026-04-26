@@ -129,6 +129,7 @@ impl App {
                     /*show_all*/ false,
                     /*include_non_interactive*/ false,
                     picker_app_server,
+                    app_server,
                 )
                 .await?
                 {

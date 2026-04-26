@@ -5,6 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::app_server_session::AppServerSession;
+use codex_app_server_client::AppServerRequestHandle;
+use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::ThreadLoadedListParams;
+use codex_app_server_protocol::ThreadLoadedListResponse;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
 use crate::diff_render::display_path_for;
 use crate::key_hint;
 use crate::legacy_core::config::Config;
@@ -18,8 +24,10 @@ use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadListCwdFilter;
 use codex_app_server_protocol::ThreadListParams;
+use codex_app_server_protocol::ThreadActiveFlag;
 use codex_app_server_protocol::ThreadSortKey;
 use codex_app_server_protocol::ThreadSourceKind;
+use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::Turn;
 use codex_protocol::ThreadId;
 use codex_utils_path as path_utils;
@@ -453,6 +461,7 @@ struct Row {
     updated_at: Option<DateTime<Utc>>,
     cwd: Option<PathBuf>,
     git_branch: Option<String>,
+    status: ThreadStatus,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -969,6 +978,7 @@ fn row_from_app_server_thread(thread: Thread) -> Option<Row> {
         }
     };
     let preview = thread.preview.trim();
+    let status = thread.status.clone();
     Some(Row {
         path: thread.path,
         preview: if preview.is_empty() {
@@ -984,6 +994,7 @@ fn row_from_app_server_thread(thread: Thread) -> Option<Row> {
             .map(|dt| dt.with_timezone(&Utc)),
         cwd: Some(thread.cwd.to_path_buf()),
         git_branch: thread.git_info.and_then(|git_info| git_info.branch),
+        status,
     })
 }
 
@@ -1540,6 +1551,9 @@ enum DevBackgroundEvent {
         thread_id: ThreadId,
         turns: std::io::Result<Vec<Turn>>,
     },
+    StatusUpdate {
+        statuses: HashMap<String, ThreadStatus>,
+    },
 }
 
 struct PreviewReadRequest {
@@ -1601,6 +1615,68 @@ fn spawn_dev_page_loader(
 
     Arc::new(move |request: PageLoadRequest| {
         let _ = request_tx.send(request);
+    })
+}
+
+fn spawn_status_poller(
+    handle: AppServerRequestHandle,
+    bg_tx: mpsc::UnboundedSender<DevBackgroundEvent>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+        let mut req_counter: i64 = 50_000;
+        interval.tick().await;
+
+        loop {
+            interval.tick().await;
+            req_counter += 1;
+
+            let loaded: Result<ThreadLoadedListResponse, _> = handle
+                .request_typed(ClientRequest::ThreadLoadedList {
+                    request_id: codex_app_server_protocol::RequestId::Integer(req_counter),
+                    params: ThreadLoadedListParams {
+                        cursor: None,
+                        limit: None,
+                    },
+                })
+                .await;
+
+            let loaded = match loaded {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::debug!("status poller: loaded_list failed: {e}");
+                    continue;
+                }
+            };
+
+            let mut statuses: HashMap<String, ThreadStatus> = HashMap::new();
+
+            for id_str in &loaded.data {
+                req_counter += 1;
+                let read: Result<ThreadReadResponse, _> = handle
+                    .request_typed(ClientRequest::ThreadRead {
+                        request_id: codex_app_server_protocol::RequestId::Integer(req_counter),
+                        params: ThreadReadParams {
+                            thread_id: id_str.clone(),
+                            include_turns: false,
+                        },
+                    })
+                    .await;
+
+                match read {
+                    Ok(resp) => {
+                        statuses.insert(id_str.clone(), resp.thread.status);
+                    }
+                    Err(e) => {
+                        tracing::debug!(thread_id = %id_str, "status poller: thread_read failed: {e}");
+                    }
+                }
+            }
+
+            if bg_tx.send(DevBackgroundEvent::StatusUpdate { statuses }).is_err() {
+                break;
+            }
+        }
     })
 }
 
@@ -1722,6 +1798,7 @@ struct DevPickerState {
     preview_max_scroll: std::cell::Cell<usize>,
     last_previewed: Option<ThreadId>,
     preview_cwd: PathBuf,
+    live_statuses: HashMap<String, ThreadStatus>,
 }
 
 impl DevPickerState {
@@ -1739,7 +1816,17 @@ impl DevPickerState {
             preview_max_scroll: std::cell::Cell::new(0),
             last_previewed: None,
             preview_cwd,
+            live_statuses: HashMap::new(),
         }
+    }
+
+    fn effective_status<'a>(&'a self, row: &'a Row) -> &'a ThreadStatus {
+        if let Some(thread_id) = row.thread_id {
+            if let Some(live) = self.live_statuses.get(&thread_id.to_string()) {
+                return live;
+            }
+        }
+        &row.status
     }
 
     fn selected_thread_id(&self) -> Option<ThreadId> {
@@ -1811,15 +1898,16 @@ pub async fn run_resume_dev_picker_with_app_server(
     config: &Config,
     show_all: bool,
     include_non_interactive: bool,
-    app_server: AppServerSession,
+    picker_app_server: AppServerSession,
+    main_app_server: &mut AppServerSession,
 ) -> Result<SessionSelection> {
-    let (bg_tx, bg_rx) = mpsc::unbounded_channel();
-    let (preview_tx, preview_rx) = mpsc::unbounded_channel();
-    let is_remote = app_server.is_remote();
+    let is_remote = picker_app_server.is_remote();
     let cwd_filter = if show_all {
         None
     } else {
-        app_server.remote_cwd_override().map(Path::to_path_buf)
+        picker_app_server
+            .remote_cwd_override()
+            .map(Path::to_path_buf)
     };
 
     let provider_filter = if is_remote {
@@ -1834,13 +1922,18 @@ pub async fn run_resume_dev_picker_with_app_server(
     };
     let preview_cwd = config.cwd.to_path_buf();
 
+    let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+    let (preview_tx, preview_rx) = mpsc::unbounded_channel();
+
     let page_loader = spawn_dev_page_loader(
-        app_server,
+        picker_app_server,
         cwd_filter,
         include_non_interactive,
-        bg_tx,
+        bg_tx.clone(),
         preview_rx,
     );
+
+    let status_poller = spawn_status_poller(main_app_server.request_handle(), bg_tx);
 
     let alt = AltScreenGuard::enter(tui);
 
@@ -1895,6 +1988,14 @@ pub async fn run_resume_dev_picker_with_app_server(
                             }
                             _ => {}
                         }
+                        if matches!(
+                            key.code,
+                            KeyCode::Enter | KeyCode::Esc
+                        ) || (key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL))
+                        {
+                            status_poller.abort();
+                        }
                         if let Some(sel) = state.picker.handle_key(key).await? {
                             return Ok(sel);
                         }
@@ -1931,12 +2032,32 @@ pub async fn run_resume_dev_picker_with_app_server(
                     DevBackgroundEvent::PreviewLoaded { thread_id, turns } => {
                         state.handle_preview_loaded(thread_id, turns);
                     }
+                    DevBackgroundEvent::StatusUpdate { statuses } => {
+                        let active_count = statuses.values().filter(|s| {
+                            matches!(s, ThreadStatus::Active { .. })
+                        }).count();
+                        let changed = statuses != state.live_statuses;
+                        tracing::info!(
+                            total = statuses.len(),
+                            active_count,
+                            changed,
+                            "status poll update"
+                        );
+                        if changed {
+                            state.live_statuses = statuses;
+                            state.picker.request_frame();
+                        }
+                    }
                 }
             }
+            // Drain main app-server events so its outgoing queue doesn't
+            // fill up and block turn completion processing.
+            Some(_) = main_app_server.next_event() => {}
             else => break,
         }
     }
 
+    status_poller.abort();
     Ok(SessionSelection::StartFresh)
 }
 
@@ -1968,12 +2089,31 @@ fn draw_dev_picker(tui: &mut Tui, state: &DevPickerState) -> std::io::Result<()>
         // Search line
         frame.render_widget_ref(search_line(&state.picker), search);
 
-        // Selected row info line (branch + turns + cwd)
+        // Selected row info line (status + branch + turns + cwd)
         let info_line: Line = if let Some(row) =
             state.picker.filtered_rows.get(state.picker.selected)
         {
             let mut spans: Vec<Span> = Vec::new();
+            match state.effective_status(row) {
+                ThreadStatus::Active { active_flags } => {
+                    if active_flags.contains(&ThreadActiveFlag::WaitingOnApproval) {
+                        spans.push(" waiting on approval".yellow());
+                    } else if active_flags.contains(&ThreadActiveFlag::WaitingOnUserInput) {
+                        spans.push(" waiting on input".yellow());
+                    } else {
+                        spans.push(" running".green());
+                    }
+                }
+                ThreadStatus::Idle => {}
+                ThreadStatus::NotLoaded => {}
+                ThreadStatus::SystemError => {
+                    spans.push(" error".red());
+                }
+            }
             if let Some(branch) = row.git_branch.as_deref() {
+                if !spans.is_empty() {
+                    spans.push("  ".into());
+                }
                 spans.push(" ".into());
                 spans.push(Span::from(branch.to_string()).cyan());
             }
@@ -2031,7 +2171,7 @@ fn draw_dev_picker(tui: &mut Tui, state: &DevPickerState) -> std::io::Result<()>
             ])
             .areas(body);
 
-            render_sidebar_list(frame, sidebar, &state.picker);
+            render_sidebar_list(frame, sidebar, state);
 
             for y in divider.y..divider.y.saturating_add(divider.height) {
                 let rect = Rect::new(divider.x, y, 1, 1);
@@ -2066,8 +2206,9 @@ fn draw_dev_picker(tui: &mut Tui, state: &DevPickerState) -> std::io::Result<()>
 fn render_sidebar_list(
     frame: &mut crate::custom_terminal::Frame,
     area: Rect,
-    state: &PickerState,
+    dev_state: &DevPickerState,
 ) {
+    let state = &dev_state.picker;
     if area.height == 0 {
         return;
     }
@@ -2086,22 +2227,41 @@ fn render_sidebar_list(
 
     for (idx, row) in rows[start..end].iter().enumerate() {
         let is_sel = start + idx == state.selected;
-        let marker = if is_sel { "▸ ".bold().cyan() } else { "  ".into() };
+
+        let status_indicator: Span = match dev_state.effective_status(row) {
+            ThreadStatus::Active { active_flags } => {
+                if active_flags.contains(&ThreadActiveFlag::WaitingOnApproval)
+                    || active_flags.contains(&ThreadActiveFlag::WaitingOnUserInput)
+                {
+                    "! ".yellow().bold()
+                } else {
+                    "● ".green()
+                }
+            }
+            ThreadStatus::SystemError => "● ".red(),
+            _ => "· ".dim(),
+        };
+
+        let marker: Span = if is_sel {
+            "▸".bold().cyan()
+        } else {
+            " ".into()
+        };
 
         let time_str = match (row.updated_at, row.created_at) {
             (Some(t), _) | (None, Some(t)) => short_time_ago(t, reference_now),
             _ => String::new(),
         };
 
-        let marker_width = 2usize;
+        let prefix_width = 3usize; // marker(1) + status(2)
         let time_width = time_str.len().min(16);
-        let gap = 2usize;
+        let gap = 1usize;
         let preview_budget = (area.width as usize)
-            .saturating_sub(marker_width + time_width + gap);
+            .saturating_sub(prefix_width + time_width + gap);
 
         let preview_text = truncate_text(row.display_preview(), preview_budget);
 
-        let mut spans: Vec<Span> = vec![marker];
+        let mut spans: Vec<Span> = vec![marker, status_indicator];
         if is_sel {
             spans.push(Span::from(preview_text).bold());
         } else {
@@ -2311,6 +2471,7 @@ mod tests {
             updated_at: Some(timestamp),
             cwd: None,
             git_branch: None,
+            status: ThreadStatus::Idle,
         }
     }
 
@@ -2325,6 +2486,7 @@ mod tests {
             updated_at: None,
             cwd: None,
             git_branch: None,
+            status: ThreadStatus::Idle,
         };
 
         assert_eq!(row.display_preview(), "My session");
@@ -2387,6 +2549,7 @@ mod tests {
             updated_at: None,
             cwd: Some(PathBuf::from("/srv/remote-project")),
             git_branch: None,
+            status: ThreadStatus::Idle,
         };
 
         assert!(state.row_matches_filter(&row));
@@ -2420,6 +2583,7 @@ mod tests {
                 updated_at: Some(now - Duration::seconds(42)),
                 cwd: None,
                 git_branch: None,
+                status: ThreadStatus::Idle,
             },
             Row {
                 path: Some(PathBuf::from("/tmp/b.jsonl")),
@@ -2430,6 +2594,7 @@ mod tests {
                 updated_at: Some(now - Duration::minutes(35)),
                 cwd: None,
                 git_branch: None,
+                status: ThreadStatus::Idle,
             },
             Row {
                 path: Some(PathBuf::from("/tmp/c.jsonl")),
@@ -2440,6 +2605,7 @@ mod tests {
                 updated_at: Some(now - Duration::hours(2)),
                 cwd: None,
                 git_branch: None,
+                status: ThreadStatus::Idle,
             },
         ];
         state.all_rows = rows.clone();
@@ -2742,6 +2908,7 @@ mod tests {
             updated_at: None,
             cwd: None,
             git_branch: None,
+            status: ThreadStatus::Idle,
         };
         state.all_rows = vec![row.clone()];
         state.filtered_rows = vec![row];
@@ -2781,6 +2948,7 @@ mod tests {
             updated_at: None,
             cwd: None,
             git_branch: None,
+            status: ThreadStatus::Idle,
         };
         state.all_rows = vec![row.clone()];
         state.filtered_rows = vec![row];

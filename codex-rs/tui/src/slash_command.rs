@@ -164,7 +164,6 @@ impl SlashCommand {
         match self {
             SlashCommand::New
             | SlashCommand::Resume
-            | SlashCommand::ResumeDev
             | SlashCommand::Fork
             | SlashCommand::Init
             | SlashCommand::Compact
@@ -207,6 +206,7 @@ impl SlashCommand {
             SlashCommand::Settings => true,
             SlashCommand::Collab => true,
             SlashCommand::Agent | SlashCommand::MultiAgents => true,
+            SlashCommand::ResumeDev => true,
             SlashCommand::Statusline => false,
             SlashCommand::Theme => false,
             SlashCommand::Title => false,
